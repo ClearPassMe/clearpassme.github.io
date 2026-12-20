@@ -22,6 +22,36 @@ LOADING = {("img", "src"), ("script", "src"), ("link", "href"), ("source", "src"
 CSS_URL = re.compile(r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)")
 
 
+def srcset_urls(value: str):
+    """URLs in a srcset, parsed like the HTML spec: a candidate's URL is a run of non-whitespace
+    (so commas inside it, e.g. in data: URLs, are kept), and only a comma after the descriptors
+    ends the candidate."""
+    urls, i, n = [], 0, len(value)
+    while i < n:
+        while i < n and (value[i].isspace() or value[i] == ","):
+            i += 1
+        start = i
+        while i < n and not value[i].isspace():
+            i += 1
+        url = value[start:i]
+        if url.endswith(","):
+            url = url.rstrip(",")       # "a.png," -> candidate ends right here
+        else:
+            depth = 0                   # skip descriptors up to the next top-level comma
+            while i < n:
+                c = value[i]
+                i += 1
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth = max(0, depth - 1)
+                elif c == "," and depth == 0:
+                    break
+        if url:
+            urls.append(url)
+    return urls
+
+
 class Page(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
@@ -50,9 +80,8 @@ class Page(HTMLParser):
             if a.get(attr):
                 self.refs.append((line, tag, attr, a[attr].strip()))
         if a.get("srcset"):
-            for part in a["srcset"].split(","):
-                if part.strip():
-                    self.refs.append((line, tag, "srcset", part.strip().split()[0]))
+            for url in srcset_urls(a["srcset"]):
+                self.refs.append((line, tag, "srcset", url))
         if a.get("style"):
             for m in CSS_URL.finditer(a["style"]):
                 self.refs.append((line, tag, "style", m.group(1).strip()))
@@ -73,12 +102,14 @@ def local_target(root: Path, page: Path, value: str):
     if value.startswith(("#", "mailto:", "tel:", "data:", "javascript:", "sms:", "whatsapp:")):
         return None
     parts = urlsplit(value)
-    if parts.scheme in ("http", "https"):
+    if parts.scheme and parts.scheme not in ("http", "https"):
+        return None
+    if parts.netloc:
+        # Absolute (https://host/...) or protocol-relative (//host/...): only this site's own
+        # host maps to a file in the repo; any other host is external.
         if parts.hostname != SITE_HOST:
             return None
         path = parts.path or "/"
-    elif parts.scheme or value.startswith("//"):
-        return None
     else:
         path = parts.path
         if not path:
