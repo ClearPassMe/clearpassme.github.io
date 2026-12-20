@@ -8,6 +8,7 @@ Fails when a page:
 
 Usage: python3 .github/scripts/check_site.py [site_root]
 """
+import os
 import re
 import sys
 from html.parser import HTMLParser
@@ -17,9 +18,50 @@ from urllib.parse import unquote, urlsplit
 SITE_HOST = "links.clearpass.me"
 SKIP_DIRS = {".git", ".github", ".idea", ".vscode", "node_modules"}
 # Attributes that LOAD a resource (mixed content applies); <a href> only navigates.
-LOADING = {("img", "src"), ("script", "src"), ("link", "href"), ("source", "src"),
-           ("video", "src"), ("audio", "src"), ("iframe", "src"), ("video", "poster")}
-CSS_URL = re.compile(r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)")
+LOADING = {("img", "src"), ("script", "src"), ("source", "src"), ("video", "src"),
+           ("audio", "src"), ("iframe", "src"), ("video", "poster"), ("embed", "src"),
+           ("track", "src"), ("object", "data"), ("input", "src")}
+# <link href> loads something only for these rel values (not preconnect/canonical/alternate).
+LOADING_LINK_RELS = {"stylesheet", "icon", "shortcut", "apple-touch-icon", "mask-icon",
+                     "manifest", "preload", "modulepreload", "prefetch"}
+# CSS function names are case-insensitive: url(), URL() and Url() are the same.
+CSS_URL = re.compile(r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)", re.IGNORECASE)
+
+
+def strip_css_comments(css: str) -> str:
+    """Remove /* ... */ comments (the browser ignores url() inside them), leaving comment-like
+    text inside quoted strings alone. Newlines inside comments are kept so line numbers stay right."""
+    out, i, n, quote = [], 0, len(css), None
+    while i < n:
+        c = css[i]
+        if quote:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(css[i + 1])
+                i += 2
+                continue
+            if c == quote:
+                quote = None
+            i += 1
+        elif c in "\"'":
+            quote = c
+            out.append(c)
+            i += 1
+        elif css.startswith("/*", i):
+            end = css.find("*/", i + 2)
+            end = n if end < 0 else end + 2
+            out.append(" " + "\n" * css.count("\n", i, end))
+            i = end
+        else:
+            out.append(c)
+            i += 1
+    return "".join(out)
+
+
+def css_urls(css: str):
+    """(line offset, url) for every url() in CSS text, ignoring comments."""
+    clean = strip_css_comments(css)
+    return [(clean.count("\n", 0, m.start()), m.group(1).strip()) for m in CSS_URL.finditer(clean)]
 
 
 def srcset_urls(value: str):
@@ -55,7 +97,7 @@ def srcset_urls(value: str):
 class Page(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.refs = []          # (line, tag, attr, value)
+        self.refs = []          # (line, tag, attr, value, loads): loads = fetched by the page
         self.lang = None
         self.has_title = False
         self.has_viewport = False
@@ -75,16 +117,18 @@ class Page(HTMLParser):
                 self.has_viewport = True
             prop = (a.get("property") or a.get("name") or "").lower()
             if prop in ("og:image", "og:url", "twitter:image") and a.get("content"):
-                self.refs.append((line, tag, prop, a["content"].strip()))
-        for attr in ("href", "src", "poster"):
-            if a.get(attr):
-                self.refs.append((line, tag, attr, a[attr].strip()))
+                self.refs.append((line, tag, prop, a["content"].strip(), False))
+        link_loads = tag == "link" and bool(set((a.get("rel") or "").lower().split()) & LOADING_LINK_RELS)
+        for attr in ("href", "src", "poster", "data"):
+            if a.get(attr) and (attr != "data" or tag == "object"):
+                loads = (tag, attr) in LOADING or (tag == "link" and attr == "href" and link_loads)
+                self.refs.append((line, tag, attr, a[attr].strip(), loads))
         if a.get("srcset"):
             for url in srcset_urls(a["srcset"]):
-                self.refs.append((line, tag, "srcset", url))
+                self.refs.append((line, tag, "srcset", url, True))
         if a.get("style"):
-            for m in CSS_URL.finditer(a["style"]):
-                self.refs.append((line, tag, "style", m.group(1).strip()))
+            for _, url in css_urls(a["style"]):
+                self.refs.append((line, tag, "style", url, True))
 
     def handle_endtag(self, tag):
         if tag == "style":
@@ -93,8 +137,8 @@ class Page(HTMLParser):
     def handle_data(self, data):
         if self.in_style:
             line = self.getpos()[0]
-            for m in CSS_URL.finditer(data):
-                self.refs.append((line, "style", "url()", m.group(1).strip()))
+            for offset, url in css_urls(data):
+                self.refs.append((line + offset, "style", "url()", url, True))
 
 
 def local_target(root: Path, page: Path, value: str):
@@ -135,8 +179,8 @@ def main() -> int:
             errors.append(f"{rel}: missing <title>")
         if not parser.has_viewport:
             errors.append(f"{rel}: missing <meta name=\"viewport\">")
-        for line, tag, attr, value in parser.refs:
-            if value.lower().startswith("http://") and ((tag, attr) in LOADING or attr in ("url()", "style", "srcset")):
+        for line, tag, attr, value, loads in parser.refs:
+            if loads and value.lower().startswith("http://"):
                 errors.append(f"{rel}:{line}: <{tag} {attr}> loads over insecure http: {value}")
                 continue
             target = local_target(root, page, value)
@@ -151,7 +195,7 @@ def main() -> int:
                 errors.append(f"{rel}:{line}: <{tag} {attr}> -> missing file: {value}")
     for e in errors:
         # GitHub Actions annotation, plus a readable line locally.
-        print(f"::error::{e}" if "GITHUB_ACTIONS" in __import__("os").environ else f"ERROR {e}")
+        print(f"::error::{e}" if "GITHUB_ACTIONS" in os.environ else f"ERROR {e}")
     print(f"Checked {len(pages)} page(s): {len(errors)} error(s).")
     return 1 if errors else 0
 
