@@ -63,6 +63,18 @@ def css_urls(css: str):
             j += 1
         return "".join(out), j + 1
 
+    def skip_blank(j):
+        """Skip whitespace and /* comments */ (allowed between @import and its string)."""
+        while j < n:
+            if css[j].isspace():
+                j += 1
+            elif css.startswith("/*", j):
+                end = css.find("*/", j + 2)
+                j = n if end < 0 else end + 2
+            else:
+                break
+        return j
+
     def word_start(j):
         return j == 0 or not (css[j - 1].isalnum() or css[j - 1] in "-_")
 
@@ -77,9 +89,7 @@ def css_urls(css: str):
             _, i = read_escape(i)
         elif css[i:i + 7].lower() == "@import":
             # @import "x.css" (a bare string, no url()) still loads a stylesheet.
-            j = i + 7
-            while j < n and css[j].isspace():
-                j += 1
+            j = skip_blank(i + 7)
             if j < n and css[j] in "\"'":
                 start = i
                 url, i = read_string(j)
