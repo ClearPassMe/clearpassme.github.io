@@ -24,27 +24,47 @@ LOADING = {("img", "src"), ("script", "src"), ("source", "src"), ("video", "src"
 LOADING_LINK_RELS = {"stylesheet", "icon", "shortcut", "apple-touch-icon", "mask-icon",
                      "manifest", "preload", "modulepreload", "prefetch"}
 def css_urls(css: str):
-    """(line offset, url) for every url() reference in CSS text.
+    """(line offset, url) for every resource reference in CSS text: url(...) and @import "...".
 
     A small quote-aware scanner, not a regex: it skips /* comments */ and ordinary strings
     (so `content: "url(/x.png)"` is just text), matches `url(` case-insensitively only as a whole
-    function name, and reads a quoted argument up to its closing quote, so
-    `url("/photo(1).png")` is captured completely."""
+    function name, reads a quoted argument up to its closing quote (so `url("/photo(1).png")`
+    is captured completely), and decodes CSS escapes (`\\ `, `\\28 `) the way a browser does."""
     found, i, n = [], 0, len(css)
 
+    def read_escape(j):
+        """css[j] is a backslash; return (decoded char, index after the escape)."""
+        j += 1
+        if j >= n:
+            return "", j
+        h = j
+        while h < n and h - j < 6 and css[h] in "0123456789abcdefABCDEF":
+            h += 1
+        if h > j:                                    # hex escape, one optional trailing space
+            code = int(css[j:h], 16)
+            if h < n and css[h] in " \t\n":
+                h += 1
+            return (chr(code) if 0 < code <= 0x10FFFF else "\ufffd"), h
+        if css[j] == "\n":                          # escaped newline: line continuation
+            return "", j + 1
+        return css[j], j + 1
+
     def read_string(j):
-        """css[j] is a quote; return (content, index after the closing quote)."""
+        """css[j] is a quote; return (decoded content, index after the closing quote)."""
         q, j, out = css[j], j + 1, []
         while j < n and css[j] != q:
-            if css[j] == "\\" and j + 1 < n:
-                out.append(css[j + 1])
-                j += 2
+            if css[j] == "\\":
+                ch, j = read_escape(j)
+                out.append(ch)
                 continue
-            if css[j] == "\n":          # unterminated string ends at the newline (CSS rule)
+            if css[j] == "\n":                      # unterminated string ends at the newline
                 break
             out.append(css[j])
             j += 1
         return "".join(out), j + 1
+
+    def word_start(j):
+        return j == 0 or not (css[j - 1].isalnum() or css[j - 1] in "-_")
 
     while i < n:
         c = css[i]
@@ -53,18 +73,36 @@ def css_urls(css: str):
             i = n if end < 0 else end + 2
         elif c in "\"'":
             _, i = read_string(i)
-        elif (css[i:i + 4].lower() == "url(" and
-              (i == 0 or not (css[i - 1].isalnum() or css[i - 1] in "-_"))):
+        elif c == "\\":
+            _, i = read_escape(i)
+        elif css[i:i + 7].lower() == "@import":
+            # @import "x.css" (a bare string, no url()) still loads a stylesheet.
+            j = i + 7
+            while j < n and css[j].isspace():
+                j += 1
+            if j < n and css[j] in "\"'":
+                start = i
+                url, i = read_string(j)
+                if url.strip():
+                    found.append((css.count("\n", 0, start), url.strip()))
+            else:
+                i = j                                # url(...) form is handled below
+        elif css[i:i + 4].lower() == "url(" and word_start(i):
             start, j = i, i + 4
             while j < n and css[j].isspace():
                 j += 1
             if j < n and css[j] in "\"'":
                 url, j = read_string(j)
-            else:                        # unquoted: runs to ")" (no quotes/parens allowed inside)
-                k = j
-                while k < n and css[k] != ")":
-                    k += 1
-                url, j = css[j:k], k
+            else:                                    # unquoted: runs to ")", escapes decoded
+                out = []
+                while j < n and css[j] != ")":
+                    if css[j] == "\\":
+                        ch, j = read_escape(j)
+                        out.append(ch)
+                    else:
+                        out.append(css[j])
+                        j += 1
+                url = "".join(out)
             while j < n and css[j] != ")":
                 j += 1
             url = url.strip()
