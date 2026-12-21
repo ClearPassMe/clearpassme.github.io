@@ -9,7 +9,6 @@ Fails when a page:
 Usage: python3 .github/scripts/check_site.py [site_root]
 """
 import os
-import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -24,44 +23,57 @@ LOADING = {("img", "src"), ("script", "src"), ("source", "src"), ("video", "src"
 # <link href> loads something only for these rel values (not preconnect/canonical/alternate).
 LOADING_LINK_RELS = {"stylesheet", "icon", "shortcut", "apple-touch-icon", "mask-icon",
                      "manifest", "preload", "modulepreload", "prefetch"}
-# CSS function names are case-insensitive: url(), URL() and Url() are the same.
-CSS_URL = re.compile(r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)", re.IGNORECASE)
+def css_urls(css: str):
+    """(line offset, url) for every url() reference in CSS text.
 
+    A small quote-aware scanner, not a regex: it skips /* comments */ and ordinary strings
+    (so `content: "url(/x.png)"` is just text), matches `url(` case-insensitively only as a whole
+    function name, and reads a quoted argument up to its closing quote, so
+    `url("/photo(1).png")` is captured completely."""
+    found, i, n = [], 0, len(css)
 
-def strip_css_comments(css: str) -> str:
-    """Remove /* ... */ comments (the browser ignores url() inside them), leaving comment-like
-    text inside quoted strings alone. Newlines inside comments are kept so line numbers stay right."""
-    out, i, n, quote = [], 0, len(css), None
+    def read_string(j):
+        """css[j] is a quote; return (content, index after the closing quote)."""
+        q, j, out = css[j], j + 1, []
+        while j < n and css[j] != q:
+            if css[j] == "\\" and j + 1 < n:
+                out.append(css[j + 1])
+                j += 2
+                continue
+            if css[j] == "\n":          # unterminated string ends at the newline (CSS rule)
+                break
+            out.append(css[j])
+            j += 1
+        return "".join(out), j + 1
+
     while i < n:
         c = css[i]
-        if quote:
-            out.append(c)
-            if c == "\\" and i + 1 < n:
-                out.append(css[i + 1])
-                i += 2
-                continue
-            if c == quote:
-                quote = None
-            i += 1
-        elif c in "\"'":
-            quote = c
-            out.append(c)
-            i += 1
-        elif css.startswith("/*", i):
+        if css.startswith("/*", i):
             end = css.find("*/", i + 2)
-            end = n if end < 0 else end + 2
-            out.append(" " + "\n" * css.count("\n", i, end))
-            i = end
+            i = n if end < 0 else end + 2
+        elif c in "\"'":
+            _, i = read_string(i)
+        elif (css[i:i + 4].lower() == "url(" and
+              (i == 0 or not (css[i - 1].isalnum() or css[i - 1] in "-_"))):
+            start, j = i, i + 4
+            while j < n and css[j].isspace():
+                j += 1
+            if j < n and css[j] in "\"'":
+                url, j = read_string(j)
+            else:                        # unquoted: runs to ")" (no quotes/parens allowed inside)
+                k = j
+                while k < n and css[k] != ")":
+                    k += 1
+                url, j = css[j:k], k
+            while j < n and css[j] != ")":
+                j += 1
+            url = url.strip()
+            if url:
+                found.append((css.count("\n", 0, start), url))
+            i = j + 1
         else:
-            out.append(c)
             i += 1
-    return "".join(out)
-
-
-def css_urls(css: str):
-    """(line offset, url) for every url() in CSS text, ignoring comments."""
-    clean = strip_css_comments(css)
-    return [(clean.count("\n", 0, m.start()), m.group(1).strip()) for m in CSS_URL.finditer(clean)]
+    return found
 
 
 def srcset_urls(value: str):
