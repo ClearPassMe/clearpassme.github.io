@@ -12,7 +12,7 @@ import os
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 
 SITE_HOST = "links.clearpass.me"
 SKIP_DIRS = {".git", ".github", ".idea", ".vscode", "node_modules"}
@@ -220,7 +220,26 @@ def resolve(base_url: str, value: str):
     scheme = urlsplit(value).scheme
     if scheme and scheme not in ("http", "https"):
         return None
-    return urljoin(base_url, value)
+    url = urlsplit(urljoin(base_url, value))
+    # urljoin() leaves an ABSOLUTE reference untouched, so ".." in https://host/a/../b would
+    # survive; a browser removes dot segments there too, so normalise the path the same way.
+    return urlunsplit((url.scheme, url.netloc, remove_dot_segments(url.path),
+                       url.query, url.fragment))
+
+
+def remove_dot_segments(path: str) -> str:
+    """RFC 3986 dot-segment removal for an absolute URL path ("/a/./b/../c" -> "/a/c"),
+    clamped at the root like a browser. Empty segments ("//") are kept as they are."""
+    out, segs = [], (path or "/").split("/")[1:]
+    for seg in segs:
+        if seg == "..":
+            if out:
+                out.pop()
+        elif seg != ".":
+            out.append(seg)
+    if segs and segs[-1] in (".", ".."):
+        out.append("")                    # "/a/.." is the directory "/", not a file
+    return "/" + "/".join(out)
 
 
 def local_target(root: Path, url: str):
