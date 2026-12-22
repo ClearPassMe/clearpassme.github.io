@@ -20,6 +20,9 @@ SKIP_DIRS = {".git", ".github", ".idea", ".vscode", "node_modules"}
 LOADING = {("img", "src"), ("script", "src"), ("source", "src"), ("video", "src"),
            ("audio", "src"), ("iframe", "src"), ("video", "poster"), ("embed", "src"),
            ("track", "src"), ("object", "data"), ("input", "src")}
+# Inline SVG: <image>, <feImage> and <use> fetch their href (SVG 2) or xlink:href (SVG 1.1).
+# A "#id" reference to the same document is skipped by resolve(), so only real loads count.
+LOADING |= {(tag, attr) for tag in ("image", "feimage", "use") for attr in ("href", "xlink:href")}
 # <link href> loads something only for these rel values (not preconnect/canonical/alternate).
 LOADING_LINK_RELS = {"stylesheet", "icon", "shortcut", "apple-touch-icon", "mask-icon",
                      "manifest", "preload", "modulepreload", "prefetch"}
@@ -180,7 +183,7 @@ class Page(HTMLParser):
             if prop in ("og:image", "og:url", "twitter:image") and a.get("content"):
                 self.refs.append((line, tag, prop, a["content"].strip(), False))
         link_loads = tag == "link" and bool(set((a.get("rel") or "").lower().split()) & LOADING_LINK_RELS)
-        for attr in ("href", "src", "poster", "data"):
+        for attr in ("href", "xlink:href", "src", "poster", "data"):
             # <base href> sets the URL other links resolve against; it is not a file to fetch.
             # Only the first one counts (HTML spec).
             if tag == "base":
