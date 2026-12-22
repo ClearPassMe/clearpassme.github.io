@@ -1,0 +1,32 @@
+# Small PR gate for the static links site: no build, no dependencies, just a Python stdlib check.
+# Runs on every PR and push to main with no path filter, so `PR Gate` can be a required status check.
+name: pr-gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-gate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    name: PR Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # Missing local files (links, images, og:image), required page tags, and insecure http:// resources.
+      - name: Check pages
+        run: python3 .github/scripts/check_site.py .
