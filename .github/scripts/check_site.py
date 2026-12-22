@@ -158,6 +158,7 @@ class Page(HTMLParser):
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.refs = []          # (line, tag, attr, value, loads): loads = fetched by the page
+        self.base_href = None   # first <base href>: every relative URL on the page resolves against it
         self.lang = None
         self.has_title = False
         self.has_viewport = False
@@ -181,7 +182,10 @@ class Page(HTMLParser):
         link_loads = tag == "link" and bool(set((a.get("rel") or "").lower().split()) & LOADING_LINK_RELS)
         for attr in ("href", "src", "poster", "data"):
             # <base href> sets the URL other links resolve against; it is not a file to fetch.
+            # Only the first one counts (HTML spec).
             if tag == "base":
+                if self.base_href is None and a.get("href"):
+                    self.base_href = a["href"].strip()
                 break
             if a.get(attr) and (attr != "data" or tag == "object"):
                 loads = (tag, attr) in LOADING or (tag == "link" and attr == "href" and link_loads)
@@ -204,19 +208,21 @@ class Page(HTMLParser):
                 self.refs.append((line + offset, "style", "url()", url, True))
 
 
-def local_target(root: Path, page: Path, value: str):
-    """Return the file a reference points to inside the site, or None if it is external/not a file."""
+def resolve(base_url: str, value: str):
+    """The absolute URL a reference loads, resolved exactly as a browser does: against the page's
+    base URL, with RFC 3986 dot-segment removal ("../" above the root stays at the root, "a/../b"
+    is "b" even when "a" does not exist). None for non-web references (#frag, mailto:, data:, ...)."""
     if value.startswith(("#", "mailto:", "tel:", "data:", "javascript:", "sms:", "whatsapp:")):
         return None
     scheme = urlsplit(value).scheme
     if scheme and scheme not in ("http", "https"):
         return None
-    # Resolve the reference exactly as a browser does: against this page's own URL on the site,
-    # with RFC 3986 dot-segment removal ("../" above the root stays at the root, "a/../b" is "b"
-    # even when "a" does not exist). Absolute and protocol-relative URLs to another host are
-    # external; only this site's own host maps to a file in the repo.
-    page_url = f"https://{SITE_HOST}/{page.relative_to(root).as_posix()}"
-    parts = urlsplit(urljoin(page_url, value))
+    return urljoin(base_url, value)
+
+
+def local_target(root: Path, url: str):
+    """The file in the repo a resolved URL points to, or None if it is on another host."""
+    parts = urlsplit(url)
     if parts.hostname != SITE_HOST:
         return None
     path = unquote(parts.path) or "/"
@@ -240,11 +246,21 @@ def main() -> int:
             errors.append(f"{rel}: missing <title>")
         if not parser.has_viewport:
             errors.append(f"{rel}: missing <meta name=\"viewport\">")
+        # The page's own URL on the site; a <base href> (itself relative to the page) replaces it
+        # as the URL every reference resolves against, which can change both the file a
+        # reference points to and whether it loads over http.
+        base_url = f"https://{SITE_HOST}/{rel.as_posix()}"
+        if parser.base_href:
+            base_url = urljoin(base_url, parser.base_href)
         for line, tag, attr, value, loads in parser.refs:
-            if loads and value.lower().startswith("http://"):
-                errors.append(f"{rel}:{line}: <{tag} {attr}> loads over insecure http: {value}")
+            url = resolve(base_url, value)
+            if url is None:
                 continue
-            target = local_target(root, page, value)
+            if loads and url.lower().startswith("http://"):
+                shown = value if url == value else f"{value} (resolves to {url})"
+                errors.append(f"{rel}:{line}: <{tag} {attr}> loads over insecure http: {shown}")
+                continue
+            target = local_target(root, url)
             if target is None:
                 continue
             try:
