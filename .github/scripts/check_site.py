@@ -12,7 +12,7 @@ import os
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 SITE_HOST = "links.clearpass.me"
 SKIP_DIRS = {".git", ".github", ".idea", ".vscode", "node_modules"}
@@ -180,6 +180,9 @@ class Page(HTMLParser):
                 self.refs.append((line, tag, prop, a["content"].strip(), False))
         link_loads = tag == "link" and bool(set((a.get("rel") or "").lower().split()) & LOADING_LINK_RELS)
         for attr in ("href", "src", "poster", "data"):
+            # <base href> sets the URL other links resolve against; it is not a file to fetch.
+            if tag == "base":
+                break
             if a.get(attr) and (attr != "data" or tag == "object"):
                 loads = (tag, attr) in LOADING or (tag == "link" and attr == "href" and link_loads)
                 self.refs.append((line, tag, attr, a[attr].strip(), loads))
@@ -205,21 +208,19 @@ def local_target(root: Path, page: Path, value: str):
     """Return the file a reference points to inside the site, or None if it is external/not a file."""
     if value.startswith(("#", "mailto:", "tel:", "data:", "javascript:", "sms:", "whatsapp:")):
         return None
-    parts = urlsplit(value)
-    if parts.scheme and parts.scheme not in ("http", "https"):
+    scheme = urlsplit(value).scheme
+    if scheme and scheme not in ("http", "https"):
         return None
-    if parts.netloc:
-        # Absolute (https://host/...) or protocol-relative (//host/...): only this site's own
-        # host maps to a file in the repo; any other host is external.
-        if parts.hostname != SITE_HOST:
-            return None
-        path = parts.path or "/"
-    else:
-        path = parts.path
-        if not path:
-            return None
-    path = unquote(path)
-    target = (root / path.lstrip("/")) if path.startswith("/") else (page.parent / path)
+    # Resolve the reference exactly as a browser does: against this page's own URL on the site,
+    # with RFC 3986 dot-segment removal ("../" above the root stays at the root, "a/../b" is "b"
+    # even when "a" does not exist). Absolute and protocol-relative URLs to another host are
+    # external; only this site's own host maps to a file in the repo.
+    page_url = f"https://{SITE_HOST}/{page.relative_to(root).as_posix()}"
+    parts = urlsplit(urljoin(page_url, value))
+    if parts.hostname != SITE_HOST:
+        return None
+    path = unquote(parts.path) or "/"
+    target = root / path.lstrip("/")
     if path.endswith("/") or target.is_dir():
         target = target / "index.html"
     return target
