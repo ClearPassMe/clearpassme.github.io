@@ -44,3 +44,9 @@ manager, test suite, or framework — editing an `.html` file and pushing to `ma
   `python3 -m http.server`) so absolute `/assets/` paths resolve.
 - Keep new pages RTL (`lang="he"`, Hebrew copy) and reuse the existing `.page` / `.button` structure rather than
   introducing new layout systems.
+- CI is closed by default (ci-check): the required `PR Gate` fails on purpose ("CI closed") until a person
+  adds the label `ci-check`, once the review has no comments left; that runs the gate on the current head only.
+  A push after it closes the gate again and `ci-check-reset.yml` removes the label; removing it by hand closes
+  it too. Only a GitHub login in the org variable `CI_CHECK_LABELERS` (comma-separated, no spaces) can open it:
+  a label added by anyone else, or carried when a PR is reopened, opens nothing and is removed; a PR opened with the label is judged by its `labeled` event (who added it), the `opened` run itself is ignored. No exception (SOC2: no code lands without a review). Run
+  `python3 .github/scripts/check_site.py .` locally before each push.

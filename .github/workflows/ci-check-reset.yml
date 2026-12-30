@@ -1,0 +1,41 @@
+name: ci-check reset
+
+# CI is closed by default (the required gate): once the review has no comments left, a person named in the org variable
+# CI_CHECK_LABELERS (comma-separated GitHub logins) adds `ci-check`, and that opens CI for the head they reviewed
+# (SOC2: no code lands without a review). This removes the label whenever it does not stand for that:
+#   - new commits were pushed after it (they are unreviewed);
+#   - the PR was reopened carrying it (no proof of who added it; a PR OPENED with it is left alone, since GitHub
+#     also sends a `labeled` event naming who added it, which the gate and the step below judge);
+#   - someone not in CI_CHECK_LABELERS added it.
+# The gate keeps CI closed in all three cases on its own; this only takes the misleading label away. Its own
+# workflow, so the gate keeps read-only permissions.
+
+on:
+  pull_request:
+    types: [ synchronize, reopened, labeled ]
+
+permissions: {}
+
+jobs:
+  remove-label:
+    name: Remove ci-check that opens nothing
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ci-check')
+      && (github.event.action != 'labeled'
+      || (github.event.label.name == 'ci-check'
+      && !contains(format(',{0},', vars.CI_CHECK_LABELERS), format(',{0},', github.event.sender.login))))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Remove the label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+        run: |
+          set -euo pipefail
+          gh api -X DELETE "repos/$REPO/issues/$PR/labels/ci-check" --silent || true
+          echo "## ci-check removed ($ACTION): an allowed person adds it again after the review" >> "$GITHUB_STEP_SUMMARY"

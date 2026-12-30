@@ -1,9 +1,18 @@
 # Small PR gate for the static links site: no build, no dependencies, just a Python stdlib check.
 # Runs on every PR and push to main with no path filter, so `PR Gate` can be a required status check.
+#
+# CI is closed by default (ci-check, the ClearPass standard since 2026-12-30; SOC2: no code lands without a
+# review): a PR without the `ci-check` label checks nothing and `PR Gate` FAILS on purpose ("CI closed"). A person
+# in the org variable CI_CHECK_LABELERS adds the label once the review has no comments left: that runs the check on
+# that head only. A later push closes the gate again and ci-check-reset.yml removes the label (also one added by
+# anyone else, or carried when the PR is opened/reopened); removing it by hand closes it too. No exception
+# (Dependabot too). A label event for any other label does nothing (`PR Gate (label event)`, skipped).
 name: pr-gate
 
 on:
   pull_request:
+    # The default three, plus the label events that open and close CI (`ci-check`).
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   workflow_dispatch:
@@ -12,15 +21,46 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-gate-${{ github.ref }}
+  # A label event for another label, and a PR opened already carrying `ci-check` (its own `labeled` event
+  # decides), get their own group: they must not cancel the PR's real run.
+  group: >-
+    pr-gate-${{ github.ref }}${{
+    (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci-check') || (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'ci-check'))) && format('-label-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
-    name: PR Gate
+    # Another label's event must not publish `PR Gate` (a skipped required check passes): its own name, skipped.
+    name: >-
+      ${{ (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci-check') || (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'ci-check'))) && 'PR Gate (label event)' || 'PR Gate' }}
+    if: >-
+      !((((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci-check') || (github.event.action == 'opened' && contains(github.event.pull_request.labels.*.name, 'ci-check'))))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: CI closed without ci-check
+        # Only an allowed person adding the label opens CI: a push after it (`synchronize`) is unreviewed (SOC2), and
+        # a PR reopened with it carries no proof of who added it. ci-check-reset.yml removes such a label.
+        if: github.event_name == 'pull_request'
+        env:
+          PR_ACTION: ${{ github.event.action }}
+          EVENT_LABEL: ${{ github.event.label.name }}
+          SENDER: ${{ github.event.sender.login }}
+          # Who may open CI (org variable, comma-separated GitHub logins, no spaces). Unset: nobody, CI stays closed.
+          LABELERS: ${{ vars.CI_CHECK_LABELERS }}
+        run: |
+          set -uo pipefail
+          if [ "$PR_ACTION" != 'labeled' ] || [ "$EVENT_LABEL" != 'ci-check' ]; then
+            REASON="$PR_ACTION: CI is closed until the review is done and an allowed person adds ci-check"
+          elif { [ -z "$SENDER" ] || ! grep -qiF ",$SENDER," <<< ",$LABELERS,"; }; then
+            REASON="ci-check added by $SENDER, who is not in CI_CHECK_LABELERS: CI stays closed"
+          else
+            echo "CI opened: ci-check added by $SENDER"
+            exit 0
+          fi
+          echo "::error title=CI closed::Nothing was checked ($REASON)."
+          exit 1
+
       - uses: actions/checkout@v7
 
       - uses: actions/setup-python@v7
